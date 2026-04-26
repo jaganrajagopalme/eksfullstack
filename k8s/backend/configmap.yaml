@@ -1,0 +1,28 @@
+---
+# ConfigMap — non-sensitive config
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: app
+data:
+  DB_HOST: "REPLACE_WITH_RDS_ENDPOINT"   # replaced by CI/CD pipeline
+  DB_PORT: "3306"
+  DB_NAME: "appdb"
+  DB_USER: "admin"
+  NODE_ENV: "production"
+  PORT: "3000"
+  CORS_ORIGIN: "http://frontend-svc"
+
+---
+# Secret — sensitive values (base64 encoded)
+# In production, use External Secrets Operator with AWS SSM
+apiVersion: v1
+kind: Secret
+metadata:
+  name: backend-secret
+  namespace: app
+type: Opaque
+stringData:
+  DB_PASSWORD: "REPLACE_WITH_DB_PASSWORD"    # replaced by CI/CD pipeline
+  JWT_SECRET: "REPLACE_WITH_JWT_SECRET"

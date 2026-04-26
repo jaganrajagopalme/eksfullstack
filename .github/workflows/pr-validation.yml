@@ -1,0 +1,173 @@
+name: 🔍 PR Validation
+
+on:
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  # ─── Lint & Unit Test: Frontend ─────────────────────────────────────────
+  test-frontend:
+    name: 🧪 Test Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Run unit tests
+        run: npm test -- --coverage --watchAll=false --passWithNoTests
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: apps/frontend/coverage
+          retention-days: 3
+
+  # ─── Lint & Unit Test: Backend ──────────────────────────────────────────
+  test-backend:
+    name: 🧪 Test Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/backend
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: testpassword
+          MYSQL_DATABASE: appdb_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Run unit tests
+        env:
+          DB_HOST:     127.0.0.1
+          DB_PORT:     3306
+          DB_NAME:     appdb_test
+          DB_USER:     root
+          DB_PASSWORD: testpassword
+          NODE_ENV:    test
+          JWT_SECRET:  test-jwt-secret
+        run: npm test -- --coverage --passWithNoTests
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: apps/backend/coverage
+          retention-days: 3
+
+  # ─── Dockerfile Lint ────────────────────────────────────────────────────
+  lint-dockerfiles:
+    name: 🐳 Lint Dockerfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: apps/frontend/Dockerfile
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: apps/backend/Dockerfile
+
+  # ─── Kubernetes Manifest Validation ─────────────────────────────────────
+  validate-k8s:
+    name: ☸️ Validate K8s Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -sSLo kubeconform.tar.gz \
+            https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz
+          tar xf kubeconform.tar.gz
+          sudo mv kubeconform /usr/local/bin/
+
+      - name: Validate manifests
+        run: |
+          kubeconform \
+            -strict \
+            -ignore-missing-schemas \
+            -kubernetes-version 1.29.0 \
+            -summary \
+            k8s/**/*.yaml
+
+  # ─── PR Summary Comment ─────────────────────────────────────────────────
+  pr-summary:
+    name: 📝 PR Summary
+    runs-on: ubuntu-latest
+    needs: [test-frontend, test-backend, lint-dockerfiles, validate-k8s]
+    if: always()
+    steps:
+      - name: Comment PR Status
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const results = {
+              frontend:    '${{ needs.test-frontend.result }}',
+              backend:     '${{ needs.test-backend.result }}',
+              dockerfiles: '${{ needs.lint-dockerfiles.result }}',
+              k8s:         '${{ needs.validate-k8s.result }}'
+            };
+
+            const icon = r => r === 'success' ? '✅' : r === 'skipped' ? '⏭️' : '❌';
+
+            const body = `## 🔍 PR Validation Summary
+
+            | Check | Status |
+            |-------|--------|
+            | Frontend Tests     | ${icon(results.frontend)} ${results.frontend} |
+            | Backend Tests      | ${icon(results.backend)}  ${results.backend}  |
+            | Dockerfile Lint    | ${icon(results.dockerfiles)} ${results.dockerfiles} |
+            | K8s Manifests      | ${icon(results.k8s)} ${results.k8s} |
+
+            *Commit: \`${{ github.sha }}\` — @${{ github.actor }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });

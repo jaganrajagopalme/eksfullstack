@@ -1,0 +1,440 @@
+name: 🚀 Build & Deploy Application
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "apps/frontend/**"
+      - "apps/backend/**"
+      - "k8s/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/frontend/**"
+      - "apps/backend/**"
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service to deploy"
+        required: true
+        default: "all"
+        type: choice
+        options: [all, frontend, backend]
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, staging, prod]
+
+env:
+  AWS_REGION:      us-east-1
+  EKS_CLUSTER:     cloudai-fullstack-eks
+  K8S_NAMESPACE:   app
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+jobs:
+  # ─── Detect changed services ──────────────────────────────────────────────
+  changes:
+    name: 🔍 Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend:  ${{ steps.filter.outputs.backend }}
+      k8s:      ${{ steps.filter.outputs.k8s }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'apps/frontend/**'
+            backend:
+              - 'apps/backend/**'
+            k8s:
+              - 'k8s/**'
+
+  # ─── Security Scan: Frontend ─────────────────────────────────────────────
+  scan-frontend:
+    name: 🔒 Scan Frontend
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || github.event.inputs.service == 'frontend' || github.event.inputs.service == 'all'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan (frontend)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: apps/frontend
+          format: sarif
+          output: trivy-frontend.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload SARIF (frontend)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-frontend.sarif
+          category: trivy-frontend
+
+  # ─── Security Scan: Backend ──────────────────────────────────────────────
+  scan-backend:
+    name: 🔒 Scan Backend
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || github.event.inputs.service == 'backend' || github.event.inputs.service == 'all'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan (backend)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: apps/backend
+          format: sarif
+          output: trivy-backend.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload SARIF (backend)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-backend.sarif
+          category: trivy-backend
+
+  # ─── Build & Push Frontend Image ─────────────────────────────────────────
+  build-frontend:
+    name: 🏗️ Build Frontend
+    runs-on: ubuntu-latest
+    needs: [changes, scan-frontend]
+    if: |
+      always() &&
+      (needs.changes.outputs.frontend == 'true' ||
+       github.event.inputs.service == 'frontend' ||
+       github.event.inputs.service == 'all')
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_uri: ${{ steps.meta.outputs.image_uri }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          TAG="${{ github.ref_name }}-${SHORT_SHA}-$(date +%Y%m%d%H%M%S)"
+          ECR_URI="${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_FRONTEND_REPO }}"
+          echo "image_tag=${TAG}"         >> $GITHUB_OUTPUT
+          echo "image_uri=${ECR_URI}:${TAG}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & Push Frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: apps/frontend
+          file: apps/frontend/Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ steps.meta.outputs.image_uri }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_FRONTEND_REPO }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+          build-args: |
+            REACT_APP_API_URL=${{ secrets.REACT_APP_API_URL }}
+
+      - name: Scan built image with Trivy
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.image_uri }}
+          format: table
+          severity: CRITICAL
+          exit-code: "1"
+
+  # ─── Build & Push Backend Image ──────────────────────────────────────────
+  build-backend:
+    name: 🏗️ Build Backend
+    runs-on: ubuntu-latest
+    needs: [changes, scan-backend]
+    if: |
+      always() &&
+      (needs.changes.outputs.backend == 'true' ||
+       github.event.inputs.service == 'backend' ||
+       github.event.inputs.service == 'all')
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_uri: ${{ steps.meta.outputs.image_uri }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          TAG="${{ github.ref_name }}-${SHORT_SHA}-$(date +%Y%m%d%H%M%S)"
+          ECR_URI="${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_BACKEND_REPO }}"
+          echo "image_tag=${TAG}"            >> $GITHUB_OUTPUT
+          echo "image_uri=${ECR_URI}:${TAG}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & Push Backend
+        uses: docker/build-push-action@v5
+        with:
+          context: apps/backend
+          file: apps/backend/Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ steps.meta.outputs.image_uri }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_BACKEND_REPO }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Scan built image with Trivy
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.image_uri }}
+          format: table
+          severity: CRITICAL
+          exit-code: "1"
+
+  # ─── Deploy to Dev ─────────────────────────────────────────────────────
+  deploy-dev:
+    name: 🟡 Deploy → Dev
+    runs-on: ubuntu-latest
+    needs: [build-frontend, build-backend]
+    if: |
+      always() &&
+      github.ref == 'refs/heads/develop' &&
+      github.event_name != 'pull_request' &&
+      (needs.build-frontend.result == 'success' || needs.build-frontend.result == 'skipped') &&
+      (needs.build-backend.result  == 'success' || needs.build-backend.result  == 'skipped')
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Deploy Backend to Dev
+        if: needs.build-backend.outputs.image_uri != ''
+        run: |
+          # Patch the deployment image inline
+          kubectl set image deployment/backend \
+            backend=${{ needs.build-backend.outputs.image_uri }} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          # Inject RDS host from SSM
+          RDS_HOST=$(aws ssm get-parameter \
+            --name "/cloudai-fullstack/dev/db/host" \
+            --query "Parameter.Value" --output text)
+
+          kubectl patch deployment backend -n ${{ env.K8S_NAMESPACE }} \
+            --type='json' \
+            -p="[{'op':'replace','path':'/spec/template/spec/containers/0/env/0/value','value':'${RDS_HOST}'}]"
+
+          kubectl rollout status deployment/backend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+      - name: Deploy Frontend to Dev
+        if: needs.build-frontend.outputs.image_uri != ''
+        run: |
+          kubectl set image deployment/frontend \
+            frontend=${{ needs.build-frontend.outputs.image_uri }} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          kubectl rollout status deployment/frontend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+      - name: Smoke Test Dev
+        run: |
+          sleep 15
+          INGRESS_HOST=$(kubectl get ingress app-ingress \
+            -n ${{ env.K8S_NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Ingress: ${INGRESS_HOST}"
+          curl -sf --retry 5 --retry-delay 5 "http://${INGRESS_HOST}/" | head -20
+
+  # ─── Deploy to Production ─────────────────────────────────────────────────
+  deploy-prod:
+    name: 🟢 Deploy → Production
+    runs-on: ubuntu-latest
+    needs: [build-frontend, build-backend]
+    if: |
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      (needs.build-frontend.result == 'success' || needs.build-frontend.result == 'skipped') &&
+      (needs.build-backend.result  == 'success' || needs.build-backend.result  == 'skipped')
+    environment: production   # requires GitHub Environment approval
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Apply Kubernetes Manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/backend/configmap.yaml
+          kubectl apply -f k8s/backend/deployment.yaml
+          kubectl apply -f k8s/frontend/deployment.yaml
+          kubectl apply -f k8s/ingress/
+
+      - name: Patch Backend image
+        if: needs.build-backend.outputs.image_uri != ''
+        run: |
+          kubectl set image deployment/backend \
+            backend=${{ needs.build-backend.outputs.image_uri }} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          # Inject secrets from SSM
+          DB_HOST=$(aws ssm get-parameter \
+            --name "/cloudai-fullstack/prod/db/host" \
+            --query "Parameter.Value" --output text)
+          DB_PASS=$(aws ssm get-parameter \
+            --name "/cloudai-fullstack/prod/db/password" \
+            --with-decryption \
+            --query "Parameter.Value" --output text)
+
+          kubectl create secret generic backend-secret \
+            --from-literal=DB_PASSWORD="${DB_PASS}" \
+            --from-literal=JWT_SECRET="${{ secrets.JWT_SECRET }}" \
+            -n ${{ env.K8S_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          kubectl rollout status deployment/backend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+      - name: Patch Frontend image
+        if: needs.build-frontend.outputs.image_uri != ''
+        run: |
+          kubectl set image deployment/frontend \
+            frontend=${{ needs.build-frontend.outputs.image_uri }} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          kubectl rollout status deployment/frontend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+      - name: Production Smoke Test
+        id: smoke
+        run: |
+          sleep 20
+          INGRESS_HOST=$(kubectl get ingress app-ingress \
+            -n ${{ env.K8S_NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Ingress: ${INGRESS_HOST}"
+
+          # Health check frontend
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --retry 5 --retry-delay 10 "http://${INGRESS_HOST}/")
+          echo "Frontend HTTP status: ${HTTP_STATUS}"
+          [ "$HTTP_STATUS" = "200" ] || exit 1
+
+          # Health check backend API
+          API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --retry 5 --retry-delay 10 "http://${INGRESS_HOST}/api/health")
+          echo "Backend API HTTP status: ${API_STATUS}"
+          [ "$API_STATUS" = "200" ] || exit 1
+
+      - name: Rollback on Failure
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          echo "🔴 Smoke test failed — rolling back..."
+          kubectl rollout undo deployment/frontend -n ${{ env.K8S_NAMESPACE }}
+          kubectl rollout undo deployment/backend  -n ${{ env.K8S_NAMESPACE }}
+          kubectl rollout status deployment/frontend -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/backend  -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+          echo "✅ Rollback complete"
+          exit 1
+
+      - name: Notify Deployment
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          INGRESS_HOST=$(kubectl get ingress app-ingress \
+            -n ${{ env.K8S_NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "N/A")
+          echo "=== Deployment ${STATUS} ==="
+          echo "Frontend: ${{ needs.build-frontend.outputs.image_tag }}"
+          echo "Backend:  ${{ needs.build-backend.outputs.image_tag }}"
+          echo "Endpoint: http://${INGRESS_HOST}"
+
+  # ─── Post-Deploy: Verify all pods healthy ─────────────────────────────────
+  verify:
+    name: ✅ Verify Cluster Health
+    runs-on: ubuntu-latest
+    needs: [deploy-prod]
+    if: always() && needs.deploy-prod.result == 'success'
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Print pod status
+        run: |
+          echo "=== Pods in namespace: app ==="
+          kubectl get pods -n app -o wide
+          echo ""
+          echo "=== Services ==="
+          kubectl get svc -n app
+          echo ""
+          echo "=== Ingress ==="
+          kubectl get ingress -n app
+          echo ""
+          echo "=== HPA ==="
+          kubectl get hpa -n app
